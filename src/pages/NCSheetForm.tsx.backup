@@ -1,0 +1,759 @@
+import React, { useState, useEffect } from 'react';
+import { Plus, Trash2, Save, Upload, ArrowLeft } from 'lucide-react';
+import { cn } from '../lib/utils';
+import { calculateRowPerformance as calculatePerformance, getPerformanceLabel } from '../lib/fuzzy';
+import { supabase } from '../lib/supabase';
+import { parseExcel } from '../lib/excel';
+import { learnFromSheet, learnMachine } from '../lib/expert';
+import { TimeInput } from '../components/TimeInput';
+import { SummaryCards } from '../components/SummaryCards';
+import { showSuccess, showError } from '../lib/swal';
+
+interface RowData {
+    id: string;
+    programNo: string;
+    programName: string;
+    planTime: string; // HH:MM:SS
+    actualTime: string; // HH:MM:SS
+    feedRate: number | '';
+    gapRate: number | null;
+    gapTime: string | null; // HH:MM:SS
+    problemCategory: string; // Storing Name for history
+    problemDesc: string;
+    remark: string;
+}
+
+interface NCSheetFormProps {
+    onBack: () => void;
+    editId?: string | null;
+}
+
+export default function NCSheetForm({ onBack, editId }: NCSheetFormProps) {
+    const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+    const [status, setStatus] = useState<'Planned' | 'Ongoing' | 'Finished'>('Planned');
+    const [machine, setMachine] = useState('');
+    const [documentNumber, setDocumentNumber] = useState('Auto-generated');
+    const [machineList, setMachineList] = useState<{ code: string, name: string }[]>([]);
+    const [performance, setPerformance] = useState<{ score: number, label: string, color: string } | null>(null);
+
+    // Dynamic Masters
+    const [problemCategories, setProblemCategories] = useState<{ id: string, name: string }[]>([]);
+    const [masterProblems, setMasterProblems] = useState<{ id: string, category_id: string, description: string }[]>([]);
+
+    const [rows, setRows] = useState<RowData[]>([
+        { id: '1', programNo: '', programName: '', planTime: '', actualTime: '', feedRate: '' as '' | number, gapRate: null, gapTime: null, problemCategory: '', problemDesc: '', remark: '' }
+    ]);
+
+    // Helper: Time HH:MM:SS to Seconds
+    const timeToSeconds = (t: string) => {
+        const parts = t.split(':').map(Number);
+        if (parts.length !== 3) return 0;
+        return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    };
+
+    // Helper: Seconds to HH:MM:SS
+    const secondsToTime = (s: number) => {
+        const absS = Math.abs(s);
+        const h = Math.floor(absS / 3600).toString().padStart(2, '0');
+        const m = Math.floor((absS % 3600) / 60).toString().padStart(2, '0');
+        const sc = (absS % 60).toString().padStart(2, '0');
+        return (s < 0 ? '-' : '') + `${h}:${m}:${sc}`;
+    };
+
+    // DataTable-like features
+    const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState(10);
+    const [searchQuery, setSearchQuery] = useState('');
+    const [sortColumn, setSortColumn] = useState<keyof RowData | null>(null);
+    const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+
+    // Load Master Data (Machines, Categories, Problems)
+    useEffect(() => {
+        const loadMasters = async () => {
+            const { data: mn } = await supabase.from('machines').select('code, name').order('code');
+            if (mn) setMachineList(mn);
+
+            const { data: cats } = await supabase.from('problem_categories').select('id, name').order('name');
+            if (cats) setProblemCategories(cats);
+
+            const { data: probs } = await supabase.from('master_problems').select('id, category_id, description');
+            if (probs) setMasterProblems(probs);
+        };
+        loadMasters();
+    }, []);
+
+    // Fetch preview document number for new entries
+    useEffect(() => {
+        const fetchPreviewDocNumber = async () => {
+            if (!editId) {
+                try {
+                    const { data, error } = await supabase.rpc('generate_document_number');
+                    if (!error && data) {
+                        setDocumentNumber(data);
+                    }
+                } catch (err) {
+                    console.error('Error fetching preview doc number:', err);
+                }
+            }
+        };
+        fetchPreviewDocNumber();
+    }, [editId]);
+
+    // Calculation Logic
+    useEffect(() => {
+        const newRows = rows.map(row => {
+            if (row.planTime && row.actualTime && row.planTime.length === 8 && row.actualTime.length === 8) {
+                const pSec = timeToSeconds(row.planTime);
+                const aSec = timeToSeconds(row.actualTime);
+                if (pSec > 0) {
+                    const diff = aSec - pSec;
+                    const rate = (diff / pSec) * 100;
+
+                    // Only update if changed to avoid loop (check roughly)
+                    if (row.gapRate?.toFixed(1) !== rate.toFixed(1)) {
+                        return { ...row, gapRate: rate, gapTime: secondsToTime(diff) };
+                    }
+                }
+            }
+            return row;
+        });
+
+        // Check if deep equal to avoid infinite loop
+        if (JSON.stringify(newRows) !== JSON.stringify(rows)) {
+            setRows(newRows);
+        }
+
+        // Calculate Global Performance
+        const validRows = newRows.filter(r => r.gapRate !== null && r.feedRate !== '');
+        if (validRows.length > 0) {
+            const totalScore = validRows.reduce((acc, row) => {
+                const feed = row.feedRate === '' ? 100 : Number(row.feedRate);
+                const gap = row.gapRate || 0;
+                return acc + calculatePerformance(gap, feed);
+            }, 0);
+            const avgScore = totalScore / validRows.length;
+            const labelInfo = getPerformanceLabel(avgScore);
+            setPerformance({ score: avgScore, label: labelInfo.label, color: labelInfo.color });
+        } else {
+            setPerformance(null);
+        }
+    }, [rows]);
+
+    const calculateRow = (row: RowData): RowData => {
+        if (row.planTime && row.actualTime && row.planTime.length === 8 && row.actualTime.length === 8) {
+            const pSec = timeToSeconds(row.planTime);
+            const aSec = timeToSeconds(row.actualTime);
+            if (pSec > 0) {
+                const diff = aSec - pSec;
+                const rate = (diff / pSec) * 100;
+                return { ...row, gapRate: rate, gapTime: secondsToTime(diff) };
+            }
+        }
+        return { ...row, gapRate: null, gapTime: null };
+    };
+
+    const handleRowChange = (id: string, field: keyof RowData, value: string | number) => {
+        setRows(prev => prev.map(r => {
+            if (r.id === id) {
+                const updated = { ...r, [field]: value };
+                // Recalculate if time changes
+                if (field === 'planTime' || field === 'actualTime') {
+                    return calculateRow(updated);
+                }
+                return updated;
+            }
+            return r;
+        }));
+    };
+
+    const addRow = () => {
+        setRows([...rows, {
+            id: Date.now().toString(),
+            programNo: '', programName: '', planTime: '', actualTime: '',
+            feedRate: '', gapRate: null, gapTime: null,
+            problemCategory: '', problemDesc: '', remark: ''
+        }]);
+    };
+
+    const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        if (e.target.files && e.target.files[0]) {
+            try {
+                const result = await parseExcel(e.target.files[0]);
+
+                if (result.machine) setMachine(result.machine);
+                if (result.date) setDate(result.date);
+
+                const newRows = result.rows.map((r, i) => {
+                    let pTime = r.planTime;
+                    if (typeof pTime === 'number') {
+                        const totalSeconds = Math.round(pTime * 86400);
+                        const h = Math.floor(totalSeconds / 3600);
+                        const m = Math.floor((totalSeconds % 3600) / 60);
+                        const s = totalSeconds % 60;
+                        pTime = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+                    }
+
+                    return {
+                        id: Date.now().toString() + i,
+                        programNo: String(r.programNo),
+                        programName: String(r.programName || ''),
+                        planTime: String(pTime || ''),
+                        actualTime: '',
+                        feedRate: '' as '' | number,
+                        gapRate: null,
+                        gapTime: null,
+                        problemCategory: '',
+                        problemDesc: '',
+                        remark: ''
+                    };
+                });
+
+                if (newRows.length > 0) {
+                    setRows(newRows);
+                    showSuccess(`Imported ${newRows.length} rows`);
+                }
+
+            } catch (err) {
+                console.error(err);
+                showError('Failed to parse Excel file.');
+            }
+        }
+    };
+
+    // Load Data for Edit
+    useEffect(() => {
+        if (editId) {
+            loadExistingData(editId);
+        }
+    }, [editId]);
+
+    const loadExistingData = async (id: string) => {
+        try {
+            // Fetch Header
+            const { data: header, error: headerError } = await supabase
+                .from('nc_headers')
+                .select('*')
+                .eq('id', id)
+                .single();
+
+            if (headerError) throw headerError;
+            if (header) {
+                setDate(header.date);
+                setMachine(header.machine_code);
+                setStatus(header.status || 'Planned');
+                setDocumentNumber(header.document_number || 'N/A');
+            }
+
+            // Fetch Details
+            const { data: details, error: detailsError } = await supabase
+                .from('nc_details')
+                .select('*')
+                .eq('header_id', id);
+
+            if (detailsError) throw detailsError;
+            if (details) {
+                const loadedRows: RowData[] = details.map((d: any) => ({
+                    id: d.id, // Keep original ID if possible, or new string
+                    programNo: d.program_number,
+                    programName: d.program_name || '',
+                    planTime: d.plan_time ? secondsToTime(d.plan_time) : '',
+                    actualTime: d.actual_time ? secondsToTime(d.actual_time) : '',
+                    feedRate: d.feed_rate === null ? '' : Number(d.feed_rate),
+                    gapRate: d.gap_rate,
+                    gapTime: (d.plan_time && d.actual_time) ? secondsToTime(d.actual_time - d.plan_time) : null,
+                    problemCategory: d.problem_category || '',
+                    problemDesc: d.problem_description || '',
+                    remark: d.remark || ''
+                }));
+                if (loadedRows.length > 0) setRows(loadedRows);
+            }
+
+        } catch (error) {
+            console.error('Error loading data:', error);
+            showError('Error loading data for edit');
+        }
+    };
+
+    const removeRow = (id: string) => {
+        setRows(rows.filter(r => r.id !== id));
+    };
+
+    const handleSave = async () => {
+        if (!machine || !date) {
+            showError('Please select a machine and date.');
+            return;
+        }
+
+        try {
+            let headerId = editId;
+
+            if (editId) {
+                // UPDATE existing header
+                const { error } = await supabase
+                    .from('nc_headers')
+                    .update({
+                        machine_code: machine,
+                        date: date,
+                        status: status,
+                        performance_score: performance?.score || 0
+                    })
+                    .eq('id', editId);
+                if (error) throw error;
+
+                // For details, simpler strategy: Delete all old, Insert all new
+                const { error: delError } = await supabase
+                    .from('nc_details')
+                    .delete()
+                    .eq('header_id', editId);
+                if (delError) throw delError;
+
+            } else {
+                // INSERT new header
+                const { data: header, error: headerError } = await supabase
+                    .from('nc_headers')
+                    .insert({
+                        machine_code: machine,
+                        date: date,
+                        status: status,
+                        performance_score: performance?.score || 0
+                    })
+                    .select()
+                    .single();
+
+                if (headerError) throw headerError;
+                headerId = header.id;
+                setDocumentNumber(header.document_number); // Set the auto-generated doc number
+            }
+
+            if (headerId) {
+                const details = rows.map(r => ({
+                    header_id: headerId,
+                    program_number: r.programNo,
+                    program_name: r.programName,
+                    plan_time: timeToSeconds(r.planTime),
+                    actual_time: timeToSeconds(r.actualTime),
+                    feed_rate: r.feedRate === '' ? null : Number(r.feedRate),
+                    gap_rate: r.gapRate,
+                    problem_category: r.problemCategory,
+                    problem_description: r.problemDesc,
+                    remark: r.remark
+                }));
+
+                const { error: detailsError } = await supabase.from('nc_details').insert(details);
+                if (detailsError) throw detailsError;
+
+                // Trigger Expert System Learning (Run sequentially to ensure completion)
+                console.log('🧠 Starting Expert System Learning...');
+                const learningData = rows.map(r => ({
+                    programName: r.programName,
+                    planTime: timeToSeconds(r.planTime),
+                    actualTime: timeToSeconds(r.actualTime)
+                }));
+
+                await learnFromSheet(learningData);
+                await learnMachine(machine);
+                console.log('✅ Expert System Learning Complete');
+
+                await showSuccess('Saved Successfully!', 'Data has been recorded.');
+                onBack(); // Go back to list
+            }
+
+        } catch (e) {
+            console.error(e);
+            showError('Error Saving', (e as any).message);
+        }
+    };
+
+    // DataTable filtering, sorting, pagination
+    const handleSort = (column: keyof RowData) => {
+        if (sortColumn === column) {
+            setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc');
+        } else {
+            setSortColumn(column);
+            setSortDirection('asc');
+        }
+    };
+
+    const filteredRows = rows.filter(row => {
+        if (!searchQuery) return true;
+        const query = searchQuery.toLowerCase();
+        return (
+            row.programNo.toLowerCase().includes(query) ||
+            row.programName.toLowerCase().includes(query) ||
+            row.problemCategory.toLowerCase().includes(query) ||
+            row.problemDesc.toLowerCase().includes(query) ||
+            row.remark.toLowerCase().includes(query)
+        );
+    });
+
+    const sortedRows = [...filteredRows].sort((a, b) => {
+        if (!sortColumn) return 0;
+        const aVal = a[sortColumn];
+        const bVal = b[sortColumn];
+
+        if (aVal === null || aVal === '') return 1;
+        if (bVal === null || bVal === '') return -1;
+
+        if (typeof aVal === 'string' && typeof bVal === 'string') {
+            return sortDirection === 'asc'
+                ? aVal.localeCompare(bVal)
+                : bVal.localeCompare(aVal);
+        }
+
+        if (typeof aVal === 'number' && typeof bVal === 'number') {
+            return sortDirection === 'asc' ? aVal - bVal : bVal - aVal;
+        }
+
+        return 0;
+    });
+
+    const totalPages = Math.ceil(sortedRows.length / pageSize);
+    const paginatedRows = sortedRows.slice((page - 1) * pageSize, page * pageSize);
+
+    // Reset to page 1 when search or pageSize changes
+    useEffect(() => {
+        setPage(1);
+    }, [searchQuery, pageSize]);
+
+    return (
+        <div className="space-y-6">
+            <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                    <button onClick={onBack} className="p-2 hover:bg-gray-100 rounded-full transition-colors">
+                        <ArrowLeft size={20} className="text-gray-600" />
+                    </button>
+                    <h1 className="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600">
+                        {editId ? 'Edit Sheet Entry' : 'New Sheet Entry'}
+                    </h1>
+                </div>
+                <div className="flex gap-2">
+                    <div className="relative">
+                        <input
+                            type="file"
+                            accept=".xlsx, .xls"
+                            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                            onChange={handleFileUpload}
+                        />
+                        <button className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 font-medium shadow-sm transition-all">
+                            <Upload size={18} /> Import Excel
+                        </button>
+                    </div>
+                    <button
+                        onClick={handleSave}
+                        className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium shadow-sm transition-all focus:ring-2 focus:ring-blue-500 focus:ring-offset-1"
+                    >
+                        <Save size={18} /> Save Sheet
+                    </button>
+                </div>
+            </div>
+
+            {/* Header Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 flex flex-col gap-4">
+                    <h3 className="font-semibold text-gray-700">Sheet Information</h3>
+                    <div className="grid grid-cols-2 gap-4">
+                        <div className="col-span-2">
+                            <label className="block text-sm font-medium text-gray-500 mb-1">
+                                Document Number {!editId && <span className="text-xs text-blue-500">(Preview)</span>}
+                            </label>
+                            <input
+                                type="text"
+                                value={documentNumber}
+                                disabled
+                                className="w-full p-2.5 bg-gray-100 border border-gray-200 rounded-lg text-gray-600 font-mono font-semibold cursor-not-allowed"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-500 mb-1">Date</label>
+                            <input
+                                type="date"
+                                value={date}
+                                onChange={(e) => setDate(e.target.value)}
+                                className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-500 mb-1">Machine No</label>
+                            <select
+                                value={machine}
+                                onChange={(e) => setMachine(e.target.value)}
+                                className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                            >
+                                <option value="">Select...</option>
+                                {machineList.map(m => (
+                                    <option key={m.code} value={m.code}>{m.code} - {m.name}</option>
+                                ))}
+                                {/* Handle case where imported/edited machine is not in the list yet */}
+                                {machine && !machineList.find(m => m.code === machine) && (
+                                    <option value={machine}>{machine} (New)</option>
+                                )}
+                            </select>
+                        </div>
+                        <div className="col-span-2">
+                            <label className="block text-sm font-medium text-gray-500 mb-1">Status</label>
+                            <select
+                                value={status}
+                                onChange={(e) => setStatus(e.target.value as 'Planned' | 'Ongoing' | 'Finished')}
+                                className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                            >
+                                <option value="Planned">📋 Planned (Draft)</option>
+                                <option value="Ongoing">⚙️ Ongoing (In Progress)</option>
+                                <option value="Finished">✅ Finished (Completed)</option>
+                            </select>
+                            <p className="text-xs text-gray-400 mt-1">
+                                {status === 'Planned' && 'Sheet is in draft mode'}
+                                {status === 'Ongoing' && 'Sheet is being worked on'}
+                                {status === 'Finished' && 'Sheet is completed and will appear in analytics'}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                {/* Summary Cards */}
+                <SummaryCards
+                    rows={rows}
+                    performance={performance}
+                    timeToSeconds={timeToSeconds}
+                    secondsToTime={secondsToTime}
+                />
+            </div>
+
+            {/* Details Table */}
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
+                <div className="p-4 border-b border-gray-100 bg-gray-50/50">
+                    <div className="flex justify-between items-center mb-3">
+                        <h3 className="font-semibold text-gray-800">Program Details</h3>
+                        <button onClick={addRow} className="flex items-center gap-1 text-sm font-medium text-blue-600 hover:text-blue-700 px-3 py-1.5 bg-blue-50 rounded-lg hover:bg-blue-100 transition-colors">
+                            <Plus size={16} /> Add Row
+                        </button>
+                    </div>
+                    <div className="flex justify-between items-center gap-4">
+                        <div className="flex items-center gap-2">
+                            <label className="text-sm text-gray-600">Show</label>
+                            <select
+                                value={pageSize}
+                                onChange={(e) => setPageSize(Number(e.target.value))}
+                                className="px-2 py-1 border border-gray-200 rounded text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            >
+                                <option value={10}>10</option>
+                                <option value={25}>25</option>
+                                <option value={50}>50</option>
+                                <option value={100}>100</option>
+                            </select>
+                            <label className="text-sm text-gray-600">entries</label>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <label className="text-sm text-gray-600">Search:</label>
+                            <input
+                                type="text"
+                                value={searchQuery}
+                                onChange={(e) => setSearchQuery(e.target.value)}
+                                placeholder="Search..."
+                                className="px-3 py-1 border border-gray-200 rounded text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                        </div>
+                    </div>
+                </div>
+                <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left" style={{ tableLayout: 'auto' }}>
+                        <thead className="bg-gray-50 text-gray-500 font-medium border-b border-gray-100">
+                            <tr>
+                                <th className="px-4 py-3">#</th>
+                                <th className="px-4 py-3 cursor-pointer hover:bg-gray-100" onClick={() => handleSort('programNo')}>
+                                    <div className="flex items-center gap-1 whitespace-nowrap">
+                                        Prog. No {sortColumn === 'programNo' && (sortDirection === 'asc' ? '↑' : '↓')}
+                                    </div>
+                                </th>
+                                <th className="px-4 py-3 cursor-pointer hover:bg-gray-100" onClick={() => handleSort('programName')}>
+                                    <div className="flex items-center gap-1 whitespace-nowrap">
+                                        Program Name {sortColumn === 'programName' && (sortDirection === 'asc' ? '↑' : '↓')}
+                                    </div>
+                                </th>
+                                <th className="px-4 py-3 whitespace-nowrap">Plan Time</th>
+                                <th className="px-4 py-3 whitespace-nowrap">Actual Time</th>
+                                <th className="px-4 py-3 text-center whitespace-nowrap">Stat</th>
+                                <th className="px-4 py-3 whitespace-nowrap">Feed</th>
+                                <th className="px-4 py-3 cursor-pointer hover:bg-gray-100" onClick={() => handleSort('problemCategory')}>
+                                    <div className="flex items-center gap-1 whitespace-nowrap">
+                                        Category {sortColumn === 'problemCategory' && (sortDirection === 'asc' ? '↑' : '↓')}
+                                    </div>
+                                </th>
+                                <th className="px-4 py-3 whitespace-nowrap">Description</th>
+                                <th className="px-4 py-3 whitespace-nowrap">Remark</th>
+                                <th className="px-4 py-3"></th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                            {paginatedRows.map((row, idx) => {
+                                const globalIndex = (page - 1) * pageSize + idx;
+                                return (
+                                    <tr key={row.id} className="hover:bg-gray-50 transition-colors group">
+                                        <td className="px-4 py-3 text-gray-400 text-xs text-center align-top pt-4">{globalIndex + 1}</td>
+
+                                        {/* Program No */}
+                                        <td className="px-4 py-3 align-top">
+                                            <input
+                                                type="text"
+                                                className="w-full bg-transparent border-none focus:ring-0 p-0 text-gray-900 placeholder-gray-300 font-medium"
+                                                placeholder="NO..."
+                                                value={row.programNo}
+                                                onChange={e => handleRowChange(row.id, 'programNo', e.target.value)}
+                                            />
+                                        </td>
+
+                                        {/* Program Name */}
+                                        <td className="px-4 py-3 align-top">
+                                            <input
+                                                type="text"
+                                                className="w-full bg-transparent border-none focus:ring-0 p-0 text-gray-900 placeholder-gray-300"
+                                                placeholder="Name..."
+                                                value={row.programName}
+                                                onChange={e => handleRowChange(row.id, 'programName', e.target.value)}
+                                            />
+                                        </td>
+
+                                        {/* Plan Time */}
+                                        <td className="px-4 py-3 align-top">
+                                            <TimeInput
+                                                className="w-full bg-gray-50 border border-transparent focus:bg-white focus:border-blue-500 rounded px-1.5 py-0.5 text-xs"
+                                                value={row.planTime}
+                                                placeholder="Plan"
+                                                onChange={val => handleRowChange(row.id, 'planTime', val)}
+                                            />
+                                        </td>
+
+                                        {/* Actual Time */}
+                                        <td className="px-4 py-3 align-top">
+                                            <TimeInput
+                                                className="w-full bg-gray-50 border border-transparent focus:bg-white focus:border-blue-500 rounded px-1.5 py-0.5 text-xs"
+                                                value={row.actualTime}
+                                                placeholder="Actual"
+                                                onChange={val => handleRowChange(row.id, 'actualTime', val)}
+                                            />
+                                        </td>
+
+                                        {/* Stats (Gap & Rate) */}
+                                        <td className="px-4 py-3 align-top text-center">
+                                            <div className="flex flex-col gap-1 items-center">
+                                                <span className={cn(
+                                                    "px-1.5 py-0.5 rounded text-[10px] font-medium min-w-[50px]",
+                                                    row.gapTime?.startsWith('-') ? "bg-green-100 text-green-700" : (row.gapTime ? "bg-red-100 text-red-700" : "text-gray-300")
+                                                )}>
+                                                    {row.gapTime || '--:--'}
+                                                </span>
+                                                <span className={cn(
+                                                    "text-[10px] font-bold",
+                                                    row.gapRate && row.gapRate <= 0 ? "text-green-600" : (row.gapRate ? "text-red-600" : "text-gray-300")
+                                                )}>
+                                                    {row.gapRate ? `${row.gapRate.toFixed(0)}%` : '-'}
+                                                </span>
+                                            </div>
+                                        </td>
+
+                                        {/* Feed Rate */}
+                                        <td className="px-4 py-3 align-top">
+                                            <input
+                                                type="number"
+                                                className="w-full bg-gray-50 border border-transparent focus:bg-white focus:border-blue-500 rounded px-1 py-1 text-center text-sm"
+                                                placeholder="100"
+                                                value={row.feedRate}
+                                                onChange={e => handleRowChange(row.id, 'feedRate', Number(e.target.value))}
+                                            />
+                                        </td>
+
+                                        {/* Problem Category */}
+                                        <td className="px-4 py-3 align-top">
+                                            <select
+                                                className="w-full bg-gray-50 border border-gray-100 rounded text-xs text-gray-700 p-1 mb-1 focus:ring-1 focus:ring-blue-500"
+                                                value={row.problemCategory}
+                                                onChange={e => {
+                                                    handleRowChange(row.id, 'problemCategory', e.target.value);
+                                                    handleRowChange(row.id, 'problemDesc', ''); // Reset desc
+                                                }}
+                                            >
+                                                <option value="">- Category -</option>
+                                                {problemCategories.map(c => (
+                                                    <option key={c.id} value={c.name}>{c.name}</option>
+                                                ))}
+                                            </select>
+                                        </td>
+
+                                        {/* Problem Description (Strict Select) */}
+                                        <td className="px-4 py-3 align-top">
+                                            <select
+                                                className="w-full bg-gray-50 border border-white hover:border-gray-200 rounded text-xs text-gray-700 p-1 focus:bg-white focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                                value={row.problemDesc}
+                                                onChange={e => handleRowChange(row.id, 'problemDesc', e.target.value)}
+                                                disabled={!row.problemCategory}
+                                            >
+                                                <option value="">- Select Problem -</option>
+                                                {masterProblems
+                                                    .filter(p => {
+                                                        const cat = problemCategories.find(c => c.name === row.problemCategory);
+                                                        return cat && p.category_id === cat.id;
+                                                    })
+                                                    .map(p => (
+                                                        <option key={p.id} value={p.description}>{p.description}</option>
+                                                    ))
+                                                }
+                                            </select>
+                                        </td>
+
+                                        {/* Remark */}
+                                        <td className="px-4 py-3 align-top">
+                                            <input
+                                                type="text"
+                                                className="w-full bg-transparent border-b border-gray-100 px-2 py-0.5 text-xs text-gray-500 focus:border-blue-500 focus:ring-0 placeholder-gray-300"
+                                                placeholder="Note..."
+                                                value={row.remark}
+                                                onChange={e => handleRowChange(row.id, 'remark', e.target.value)}
+                                            />
+                                        </td>
+
+                                        {/* Delete Row */}
+                                        <td className="px-4 py-3 text-center align-middle">
+                                            <button onClick={() => removeRow(row.id)} className="text-gray-300 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100">
+                                                <Trash2 size={16} />
+                                            </button>
+                                        </td>
+                                    </tr>
+                                )
+                            })}
+                        </tbody>
+                    </table>
+                </div>
+
+                {/* Pagination Controls - Outside overflow container */}
+                {rows.length > 0 && (
+                    <div className="p-4 border-t border-gray-100 flex items-center justify-between bg-gray-50/50">
+                        <span className="text-sm text-gray-500">
+                            Showing {((page - 1) * pageSize) + 1} to {Math.min(page * pageSize, sortedRows.length)} of {sortedRows.length} entries
+                            {searchQuery && ` (filtered from ${rows.length} total entries)`}
+                        </span>
+                        <div className="flex gap-2">
+                            <button
+                                onClick={() => setPage(p => Math.max(1, p - 1))}
+                                disabled={page === 1}
+                                className="px-3 py-1 text-sm bg-white border border-gray-200 rounded hover:bg-gray-50 disabled:opacity-50"
+                            >
+                                Previous
+                            </button>
+                            <button
+                                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                                disabled={page >= totalPages}
+                                className="px-3 py-1 text-sm bg-white border border-gray-200 rounded hover:bg-gray-50 disabled:opacity-50"
+                            >
+                                Next
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {rows.length === 0 && (
+                    <div className="p-8 text-center text-gray-400 text-sm">No details yet. Click "Add Row" to start.</div>
+                )}
+            </div>
+        </div>
+    );
+}
+
